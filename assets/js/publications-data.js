@@ -17,7 +17,7 @@
     const FALLBACK_URL = 'data/bibliography.bib';
     const DBLP_SPARQL = 'https://sparql.dblp.org/sparql';
     const OPENALEX_API = 'https://api.openalex.org/works';
-    const CACHE_KEY = 'publications-cache-v4';
+    const CACHE_KEY = 'publications-cache-v5';
     const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
     const TYPE_ORDER = ['article', 'inproceedings', 'incollection', 'book', 'column', 'misc'];
 
