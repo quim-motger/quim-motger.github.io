@@ -60,8 +60,32 @@
     font-style: italic;
 }
 
+.oa-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.6;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.oa-link:hover {
+    background: var(--accent);
+    color: #fff;
+}
+
 @media screen and (max-width: 768px) {
     #publications-list .row-aside .badge {
+        display: none;
+    }
+
+    .oa-link span {
         display: none;
     }
 }
@@ -69,14 +93,7 @@
 
 <script>
 (function() {
-    const TYPES = {
-        article:       { icon: 'fa-newspaper',   label: 'Journal',      color: '#3498db' },
-        inproceedings: { icon: 'fa-users',       label: 'Conference',   color: '#27ae60' },
-        incollection:  { icon: 'fa-book-open',   label: 'Book Chapter', color: '#e67e22' },
-        book:          { icon: 'fa-book',        label: 'Book',         color: '#8e44ad' },
-        column:        { icon: 'fa-pen-nib',     label: 'Column',       color: '#d4a017' },
-        misc:          { icon: 'fa-file-lines',  label: 'Pre-print',    color: '#c0392b' }
-    };
+    const TYPES = window.PublicationsData.TYPES;
     const OTHER = { icon: 'fa-file', label: 'Other', color: '#7f8c8d' };
     const MY_NAMES = /^(Quim|Joaquim) Motger/;
 
@@ -150,6 +167,7 @@
                     <p class="row-meta"><span class="pub-venue">${escapeHtml(entry.venue)}</span></p>
                 </div>
                 <div class="row-aside">
+                    ${entry.pdf ? `<span class="oa-link" role="link" tabindex="0" data-href="${escapeHtml(entry.pdf.url)}" title="Free to read: ${escapeHtml(entry.pdf.label)}"><i class="fas fa-unlock"></i><span>${escapeHtml(entry.pdf.label)}</span></span>` : ''}
                     <span class="badge" style="background: ${hexToTint(info.color)}; color: ${info.color};">${info.label}</span>
                     ${entry.url ? '<i class="fas fa-arrow-up-right-from-square row-link-icon"></i>' : ''}
                 </div>
@@ -185,6 +203,18 @@
             renderFilters(allEntries);
             renderList();
             document.getElementById('publication-search').addEventListener('input', renderList);
+
+            // Open-access button lives inside the row link, so it opens its own target
+            const openAccess = event => {
+                const link = event.target.closest('.oa-link');
+                if (!link || (event.type === 'keydown' && event.key !== 'Enter')) return;
+                event.preventDefault();
+                event.stopPropagation();
+                window.open(link.dataset.href, '_blank', 'noopener');
+            };
+            const list = document.getElementById('publications-list');
+            list.addEventListener('click', openAccess);
+            list.addEventListener('keydown', openAccess);
         })
         .catch(error => {
             console.error('Error loading publications:', error);

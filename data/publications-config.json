@@ -7,7 +7,7 @@
   },
   "exclude": {
     "types": ["phdthesis", "mastersthesis", "proceedings"],
-    "titlePatterns": ["^Preface\\b", "^Editorial\\b"],
+    "titlePatterns": ["^Preface\\b", "^Editorial\\b", "^AIRE 20\\d{2}:"],
     "ids": [
       "dblp:conf/re/GhavanatiMF25",
       "dblp:journals/corr/abs-2106-10901",

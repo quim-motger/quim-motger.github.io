@@ -9,7 +9,9 @@
  *
  * Usage: PublicationsData.load().then(result => ...)
  *   result = { entries: [...], sources: { dblp, openalex }, fallback, profiles }
- *   entry  = { id, type, title, authors: [..], venue, year, url, doi, source }
+ *   entry  = { id, type, title, authors: [..], venue, year, url, doi, source,
+ *              date, pdf }   (from OpenAlex when available: the full publication date and the
+ *              best free-to-read copy { url, label }, e.g. UPCommons or arXiv)
  *   type   ∈ article | inproceedings | incollection | book | column | misc (pre-print)
  */
 (function () {
@@ -17,7 +19,7 @@
     const FALLBACK_URL = 'data/bibliography.bib';
     const DBLP_SPARQL = 'https://sparql.dblp.org/sparql';
     const OPENALEX_API = 'https://api.openalex.org/works';
-    const CACHE_KEY = 'publications-cache-v5';
+    const CACHE_KEY = 'publications-cache-v7';
     const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
     const TYPE_ORDER = ['article', 'inproceedings', 'incollection', 'book', 'column', 'misc'];
 
@@ -159,17 +161,37 @@ GROUP BY ?p`;
         return parts.length === 2 ? `${parts[1].trim()} ${parts[0].trim()}` : name;
     }
 
+    // Best free-to-read copy of a work: institutional repository (UPCommons) first, then arXiv,
+    // then other repositories/publishers. Lower rank = preferred; direct PDFs beat landing pages.
+    function pickOpenAccess(locations) {
+        let best = null;
+        (locations || []).forEach(location => {
+            const url = location.pdf_url || location.landing_page_url;
+            if (!location.is_oa || !url) return;
+            let rank, label;
+            if (/upcommons\.upc\.edu|hdl\.handle\.net\/2117\//i.test(url)) { rank = 0; label = 'UPCommons'; }
+            else if (/arxiv\.org/i.test(url)) { rank = 1; label = 'arXiv'; }
+            else if (/ceur-ws\.org/i.test(url)) { rank = 2; label = 'CEUR-WS'; }
+            else if (/zenodo|figshare/i.test(url)) { rank = 5; label = 'Zenodo'; }
+            else { rank = location.pdf_url ? 3 : 4; label = 'Open access'; }
+            rank += location.pdf_url ? 0 : 0.5;
+            if (!best || rank < best.rank) best = { url, label, rank };
+        });
+        return best;
+    }
+
     function loadOpenAlex(authorId) {
         const url = `${OPENALEX_API}?filter=author.id:${authorId}&per_page=200` +
-            '&select=id,doi,title,publication_year,publication_date,type,authorships,primary_location';
+            '&select=id,doi,title,publication_year,publication_date,type,authorships,primary_location,locations';
         return fetchJson(url).then(data => data.results.map(work => {
             const location = work.primary_location || {};
             const source = location.source || {};
             const isArxiv = /arxiv/i.test(source.display_name || '');
             let type = OPENALEX_TYPES[work.type] || null;
             if (isArxiv) type = 'misc';
-            // Skip datasets, software, theses and deposits in generic repositories (Zenodo, Figshare, ...)
-            if (source.type === 'repository' && !isArxiv) type = null;
+            // Deposits in repositories (UPCommons, Zenodo, ...) are never listed as publications of their
+            // own, but they are kept: they are often the free copy of a paper that dblp lists
+            const repository = source.type === 'repository' && !isArxiv;
 
             const doi = normalizeDoi(work.doi);
             return {
@@ -183,11 +205,14 @@ GROUP BY ?p`;
                 venue: isArxiv ? 'arXiv' : (source.display_name || ''),
                 year: String(work.publication_year || ''),
                 date: work.publication_date || '',
+                pdf: pickOpenAccess(work.locations),
+                repository,
                 doi,
                 url: doi ? `https://doi.org/${doi}` : (location.landing_page_url || ''),
                 source: 'openalex'
             };
-        }).filter(entry => entry.type && entry.doi && entry.title));
+        // DOI-less works are kept: they can still enrich dblp entries (dates, PDFs, citations)
+        }).filter(entry => entry.type && entry.title));
     }
 
     // ---------- offline snapshot ----------
@@ -255,7 +280,14 @@ GROUP BY ?p`;
 
     function applyOverrides(entry, overrides) {
         const patch = overrides[entry.id] || (entry.doi && overrides['doi:' + entry.doi]);
-        return classifyColumn(patch ? Object.assign({}, entry, patch) : entry);
+        return withFreeCopy(classifyColumn(patch ? Object.assign({}, entry, patch) : entry));
+    }
+
+    // dblp links some papers (e.g. CEUR-WS workshop papers) straight to a free PDF
+    function withFreeCopy(entry) {
+        return !entry.pdf && /^https?:\/\/(www\.)?ceur-ws\.org\//i.test(entry.url || '')
+            ? Object.assign({}, entry, { pdf: { url: entry.url, label: 'CEUR-WS' } })
+            : entry;
     }
 
     function merge(dblpEntries, openAlexEntries, config) {
@@ -267,18 +299,26 @@ GROUP BY ?p`;
         const published = entries.filter(e => e.type !== 'misc');
         entries = entries.filter(e => e.type !== 'misc' || !published.some(p => similarTitles(p.title, e.title)));
 
-        // dblp only provides the year: borrow the full publication date from OpenAlex (matched by DOI or title)
+        // dblp only provides the year, the DOI and the venue: borrow the full publication date,
+        // citation links and open-access PDF from the matching OpenAlex work(s) (matched by DOI or title)
         entries = entries.map(e => {
-            if (e.date) return e;
-            const match = openAlexEntries.find(w => w.date && w.year === e.year &&
-                ((e.doi && w.doi === e.doi) || similarTitles(w.title, e.title)));
-            return match ? Object.assign({}, e, { date: match.date }) : e;
+            const matches = openAlexEntries.filter(w =>
+                (e.doi && w.doi === e.doi) ||
+                (Math.abs((Number(w.year) || 0) - (Number(e.year) || 0)) <= 1 && similarTitles(w.title, e.title)));
+            if (!matches.length) return e;
+            const dated = matches.find(w => w.date && w.year === e.year);
+            const pdfs = matches.map(w => w.pdf).filter(Boolean).sort((a, b) => a.rank - b.rank);
+            return Object.assign({}, e, {
+                date: e.date || (dated ? dated.date : ''),
+                pdf: pdfs[0] || null
+            });
         });
 
         // Add OpenAlex works that dblp does not know about
         const knownDois = new Set(dblpEntries.map(e => e.doi).filter(Boolean));
         openAlexEntries.forEach(work => {
-            if (isExcluded(work, exclude) || knownDois.has(work.doi)) return;
+            // Only DOI-registered works published in a real venue are added as new entries
+            if (!work.doi || work.repository || isExcluded(work, exclude) || knownDois.has(work.doi)) return;
             const duplicate = dblpEntries.concat(entries).some(e => similarTitles(e.title, work.title));
             if (duplicate) return;
             entries.push(work);
@@ -286,6 +326,25 @@ GROUP BY ?p`;
         });
 
         return entries.map(e => applyOverrides(e, overrides));
+    }
+
+    // Some free copies (e.g. UPCommons deposits) are indexed without being linked to the author profile,
+    // so papers still lacking a copy are looked up by title. Datasets/software with the same title are ignored.
+    function findMissingFreeCopies(entries) {
+        return Promise.all(entries.map(entry => {
+            if (entry.pdf) return entry;
+            const url = `${OPENALEX_API}?search=${encodeURIComponent(entry.title)}&per_page=5` +
+                '&select=title,publication_year,type,locations';
+            return fetchJson(url).then(data => {
+                const copies = data.results
+                    .filter(w => !['dataset', 'software'].includes(w.type) && similarTitles(w.title, entry.title) &&
+                        Math.abs((Number(w.publication_year) || 0) - (Number(entry.year) || 0)) <= 1)
+                    .map(w => pickOpenAccess(w.locations))
+                    .filter(copy => copy && copy.rank < 5)
+                    .sort((a, b) => a.rank - b.rank);
+                return copies.length ? Object.assign({}, entry, { pdf: copies[0] }) : entry;
+            }).catch(() => entry);
+        }));
     }
 
     function sortEntries(entries) {
@@ -325,14 +384,18 @@ GROUP BY ?p`;
                             profiles
                         }));
                     }
-                    const result = {
-                        entries: sortEntries(merge(dblp || [], openalex || [], config)),
-                        sources: { dblp: !!dblp, openalex: !!openalex },
-                        fallback: false,
-                        profiles
-                    };
-                    if (dblp && openalex) writeCache(result);
-                    return result;
+                    const merged = merge(dblp || [], openalex || [], config);
+                    // Only look for missing copies when OpenAlex is reachable
+                    return (openalex ? findMissingFreeCopies(merged) : Promise.resolve(merged)).then(entries => {
+                        const result = {
+                            entries: sortEntries(entries),
+                            sources: { dblp: !!dblp, openalex: !!openalex },
+                            fallback: false,
+                            profiles
+                        };
+                        if (dblp && openalex) writeCache(result);
+                        return result;
+                    });
                 });
             })
             .catch(error => {
@@ -343,5 +406,15 @@ GROUP BY ?p`;
         return pending;
     }
 
-    window.PublicationsData = { load };
+    // Display metadata per publication type (shared by the Publications and Research Map pages)
+    const TYPES = {
+        article:       { icon: 'fa-newspaper',   label: 'Journal',      color: '#3498db' },
+        inproceedings: { icon: 'fa-users',       label: 'Conference',   color: '#27ae60' },
+        incollection:  { icon: 'fa-book-open',   label: 'Book Chapter', color: '#e67e22' },
+        book:          { icon: 'fa-book',        label: 'Book',         color: '#8e44ad' },
+        column:        { icon: 'fa-pen-nib',     label: 'Column',       color: '#d4a017' },
+        misc:          { icon: 'fa-file-lines',  label: 'Pre-print',    color: '#c0392b' }
+    };
+
+    window.PublicationsData = { load, TYPES };
 })();
